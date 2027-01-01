@@ -11,7 +11,7 @@ Adapts **Evo-L2S — *Multi-objective Evolutionary Merging Enables Efficient Rea
 - **Shared Ancestor (for TIES / DARE task vectors):** `Qwen/Qwen2.5-1.5B` (configurable to `Qwen/Qwen2.5-Math-1.5B`)
 
 ## 2. Feasibility Adaptations (Cluster → 1× Colab GPU)
-1. **In-Memory Weight Swapping:** Keep `fast`, `slow`, and `base` CPU state dicts (~3 GB each in `bf16`/`fp16`, ~9 GB RAM total) and copy merged weights directly into **one live GPU model** (<0.4s/merge, 0 disk writes vs MergeKit).
+1. **In-Memory Weight Swapping:** Keep `fast`, `slow`, and `base` CPU state dicts (shared tied storage preserved) and merge **tensor-by-tensor in PyTorch `float32` on GPU** directly into **one live GPU model** (zero disk writes vs MergeKit, safe inside 12.7 GB free Colab T4 RAM!).
 2. **Compact 8-Gene Layer-Wise Genome:** `[0, 1]^8` = 1 `embed/norm` weight + 7 transformer layer-block weights (4 layers per block across 28 layers), enabling meaningful NSGA-II convergence in ~24–40 genome evaluations!
 3. **Entropy-Guided Fitness Subset:** Score a calibration pool (`120` GSM8K `train` items) by `slow` model token-level predictive entropy, then select `40` stratified informative items across entropy bins for fast NSGA-II fitness evaluation.
 4. **Cross-Template Fairness & Multi-EOS Safety:** Evaluate `fast_native` and `slow_native` as reference ceilings using their own chat templates, and evaluate ALL merged models (`linear`, `slerp`, `ties`, `dare`, `evo_l2s`) under **one unified prompt template** (`<｜User｜>...<｜Assistant｜><think>`) with multi-EOS stopping (`[151643, 151645, tokenizer.eos_token_id]`) so neither merged endpoint loops infinitely.

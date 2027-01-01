@@ -33,10 +33,13 @@ def _plot_pareto_front(summary: dict[str, Any], out_dir: Path) -> Path | None:
                 s=22, alpha=0.28, color="#999999", label="NSGA-II Search Cloud (fitness subset)",
             )
 
+        ep_pts = [r for r in baselines if r["kind"] == "endpoint"]
+        st_pts = [r for r in baselines if r["kind"] == "static_merge"]
+        if ep_pts:
+            ax.scatter([r["mean_tokens"] for r in ep_pts], [r["accuracy"] * 100.0 for r in ep_pts], s=95, color="#111111", marker="s", zorder=4, label="Native Endpoints")
+        if st_pts:
+            ax.scatter([r["mean_tokens"] for r in st_pts], [r["accuracy"] * 100.0 for r in st_pts], s=85, color="#0072B2", marker="o", zorder=4, label="Static Merges")
         for rec in baselines:
-            color = "#111111" if rec["kind"] == "endpoint" else "#0072B2"
-            marker = "s" if rec["kind"] == "endpoint" else "o"
-            ax.scatter(rec["mean_tokens"], rec["accuracy"] * 100.0, s=90, color=color, marker=marker, zorder=4)
             ax.annotate(rec["name"], (rec["mean_tokens"], rec["accuracy"] * 100.0), textcoords="offset points", xytext=(6, 5), fontsize=7.8)
 
         if evo_test:
@@ -54,9 +57,10 @@ def _plot_pareto_front(summary: dict[str, Any], out_dir: Path) -> Path | None:
 
         ax.set_xlabel("Mean Output Tokens ↓ (cheaper / faster)")
         ax.set_ylabel("GSM8K Accuracy (%) ↑")
-        ax.set_title("Evo-L2S Pareto Front: Fast vs Slow Thinking Merge", fontsize=12, fontweight="bold", pad=18)
+        ax.set_title("Evo-L2S Pareto Front: Fast vs Slow Thinking Merge", fontsize=12, fontweight="bold", pad=26)
         ax.grid(True, alpha=0.25)
-        ax.legend(frameon=False, loc="lower center", bbox_to_anchor=(0.5, 1.00), ncol=2, fontsize=8.5)
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(frameon=False, loc="lower center", bbox_to_anchor=(0.5, 1.00), ncol=2, fontsize=8.5)
         fig.tight_layout()
         out = out_dir / "pareto_front.png"
         fig.savefig(out, dpi=160, bbox_inches="tight")
@@ -71,7 +75,14 @@ def _plot_layer_genome(summary: dict[str, Any], out_dir: Path) -> Path | None:
         return None
     mat = np.asarray([r["genome"] for r in evo_test], dtype=np.float32)
     n_genes = mat.shape[1]
-    x_labels = ["embed/norm"] + [f"Blk {i}\n(L{i*4}-{i*4+3})" for i in range(n_genes - 1)]
+    n_blocks = max(1, n_genes - 1)
+    n_layers = int(summary.get("config", {}).get("num_layers", n_blocks * 4))
+    block_labels = []
+    for i in range(n_blocks):
+        l0 = (i * n_layers) // n_blocks
+        l1 = ((i + 1) * n_layers) // n_blocks - 1
+        block_labels.append(f"Blk {i}\n(L{l0}-{l1})")
+    x_labels = ["embed/norm"] + block_labels
     y_labels = [r["name"] for r in evo_test]
 
     fig, ax = plt.subplots(figsize=(9.6, 3.6))
@@ -122,7 +133,10 @@ def _plot_hypervolume(summary: dict[str, Any], out_dir: Path) -> Path | None:
         ax2b = ax2.twinx()
         ax2b.plot(gens, min_t, marker="^", linewidth=2.0, color="#D55E00", linestyle="--", label="Min Tokens ↓")
         ax2b.set_ylabel("Min Mean Tokens ↓", color="#D55E00")
-        ax2.set_title("Accuracy vs Token Compression by Gen", fontsize=11.5, fontweight="bold")
+        ax2.set_title("Accuracy vs Token Compression by Gen", fontsize=11.5, fontweight="bold", pad=18)
+        h1, l1 = ax2.get_legend_handles_labels()
+        h2, l2 = ax2b.get_legend_handles_labels()
+        ax2.legend(h1 + h2, l1 + l2, frameon=False, loc="lower center", bbox_to_anchor=(0.5, 1.00), ncol=2, fontsize=8.5)
 
         fig.tight_layout()
         out = out_dir / "evolution_hypervolume.png"
@@ -138,6 +152,8 @@ def _plot_entropy_and_lengths(res_dir: Path, summary: dict[str, Any], out_dir: P
         return None
     ent_data = json.loads(ent_path.read_text(encoding="utf-8"))
     ents = ent_data.get("entropies", [])
+    if not ents:
+        return None
     sel = set(ent_data.get("selected_indices", []))
     sel_ents = [e for i, e in enumerate(ents) if i in sel]
 
@@ -160,8 +176,10 @@ def _plot_entropy_and_lengths(res_dir: Path, summary: dict[str, Any], out_dir: P
             if rec.get("lengths"):
                 length_series.append((rec["name"], rec["lengths"], "#009E73"))
         if length_series:
+            all_lens = [x for _, ls, _ in length_series for x in ls]
+            bins = np.histogram_bin_edges(all_lens, bins=16)
             for lbl, lens, color in length_series:
-                ax2.hist(lens, bins=16, alpha=0.45, color=color, label=f"{lbl} (μ={np.mean(lens):.0f})")
+                ax2.hist(lens, bins=bins, alpha=0.45, color=color, label=f"{lbl} (μ={np.mean(lens):.0f})")
             ax2.set_xlabel("Generated Tokens per Problem ↓")
             ax2.set_ylabel("Problem Count")
             ax2.set_title("Output Length Distribution", fontsize=11.5, fontweight="bold")

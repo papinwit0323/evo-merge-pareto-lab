@@ -6,8 +6,8 @@ import math
 import re
 
 _HASH_RE = re.compile(r"####\s*([^\n]+)")
-_NUM_RE = re.compile(r"[-+]?\d{1,3}(?:,\d{3})*(?:\.\d+)?|[-+]?\d+(?:\.\d+)?")
-_FRAC_RE = re.compile(r"\\(?:d?frac)\s*\{\s*([-+]?\d+(?:\.\d+)?)\s*\}\s*\{\s*([-+]?\d+(?:\.\d+)?)\s*\}")
+_NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+_FRAC_RE = re.compile(r"(-?)\s*\\(?:d?frac)\s*\{\s*([-+]?\d+(?:\.\d+)?)\s*\}\s*\{\s*([-+]?\d+(?:\.\d+)?)\s*\}")
 
 
 def _extract_last_boxed(text: str) -> str | None:
@@ -36,13 +36,14 @@ def parse_number(text: str | None) -> float | None:
     if not isinstance(text, str) or not text.strip():
         return None
     cleaned = text.strip().replace("$", "").replace("€", "").replace("£", "")
-    # Handle LaTeX fractions like \frac{3}{2}
+    # Handle LaTeX fractions like \frac{3}{2} or -\frac{3}{2}
     fm = _FRAC_RE.fullmatch(cleaned.strip().rstrip("."))
     if fm:
-        num, den = float(fm.group(1)), float(fm.group(2))
+        sign = -1.0 if fm.group(1) == "-" else 1.0
+        num, den = float(fm.group(2)), float(fm.group(3))
         if den == 0.0:
             return None
-        val = num / den
+        val = sign * (num / den)
         return val if math.isfinite(val) else None
 
     cleaned_no_pct = cleaned.replace("%", "").strip()

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import time
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -11,13 +13,7 @@ import numpy as np
 
 from evo_merge.config import EvoMergeConfig, config_to_dict, validate_config
 from evo_merge.math_eval import extract_gsm8k_gold, is_math_correct
-from evo_merge.merge_ops import (
-    apply_genome_layer_weights,
-    dare_merge_array,
-    linear_merge_array,
-    slerp_merge_array,
-    ties_merge_array,
-)
+from evo_merge.merge_ops import map_key_to_gene_idx
 from evo_merge.nsga2 import (
     EvaluatedIndividual,
     compute_hypervolume_2d,
@@ -50,6 +46,107 @@ def _load_causal_lm(auto_model_cls: Any, model_name: str, model_dtype: Any) -> A
         return auto_model_cls.from_pretrained(model_name, torch_dtype=model_dtype)
 
 
+def _merge_tensor_torch(
+    name: str,
+    f_t: Any,
+    s_t: Any,
+    b_t: Any | None,
+    *,
+    method: str,
+    cfg: EvoMergeConfig,
+    genome: np.ndarray | None,
+    weight_slow: float,
+    device: Any,
+) -> Any:
+    """Memory-safe tensor-by-tensor merge in PyTorch float32 on ``device`` (avoids 20+ GB CPU NumPy spikes)."""
+    import torch
+
+    f = f_t.to(device=device, dtype=torch.float32)
+    s = s_t.to(device=device, dtype=torch.float32)
+
+    if method == "fast":
+        return f
+    if method == "slow":
+        return s
+
+    def _slerp(v0: Any, v1: Any, t: float) -> Any:
+        if t <= 0.0:
+            return v0
+        if t >= 1.0:
+            return v1
+        n0 = torch.linalg.norm(v0)
+        n1 = torch.linalg.norm(v1)
+        if float(n0.item()) < 1e-12 or float(n1.item()) < 1e-12:
+            return (1.0 - t) * v0 + t * v1
+        u0 = v0 / n0
+        u1 = v1 / n1
+        dot = float(torch.clamp(torch.sum(u0 * u1), -1.0, 1.0).item())
+        if abs(dot) > 0.9995:
+            return (1.0 - t) * v0 + t * v1
+        theta_0 = math.acos(dot)
+        sin_t0 = math.sin(theta_0)
+        if abs(sin_t0) < 1e-8:
+            return (1.0 - t) * v0 + t * v1
+        w0 = math.sin(theta_0 * (1.0 - t)) / sin_t0
+        w1 = math.sin(theta_0 * t) / sin_t0
+        m_dir = w0 * u0 + w1 * u1
+        m_norm = torch.linalg.norm(m_dir)
+        if float(m_norm.item()) < 1e-12:
+            return (1.0 - t) * v0 + t * v1
+        return m_dir * (((1.0 - t) * n0 + t * n1) / m_norm)
+
+    if method == "linear":
+        t = float(weight_slow)
+        return (1.0 - t) * f + t * s
+    if method == "slerp":
+        return _slerp(f, s, float(weight_slow))
+    if method == "evo_l2s":
+        assert genome is not None
+        g_idx = map_key_to_gene_idx(name, num_layers=cfg.num_layers, num_blocks=cfg.num_layer_blocks)
+        t = max(0.0, min(1.0, float(genome[g_idx])))
+        return _slerp(f, s, t)
+    if method == "ties":
+        if b_t is None:
+            raise ValueError("base_sd required for TIES merging.")
+        b = b_t.to(device=device, dtype=torch.float32)
+        ws = float(weight_slow)
+        wf = 1.0 - ws
+
+        def _trim(tau: Any) -> Any:
+            if cfg.ties_density >= 1.0:
+                return tau
+            if cfg.ties_density <= 0.0:
+                return torch.zeros_like(tau)
+            flat = tau.abs().reshape(-1)
+            k = max(1, int(math.ceil(flat.numel() * cfg.ties_density)))
+            if k >= flat.numel():
+                return tau
+            thresh = torch.kthvalue(flat, flat.numel() - k + 1).values
+            return torch.where(tau.abs() >= thresh, tau, torch.zeros_like(tau))
+
+        tf = _trim(f - b)
+        ts = _trim(s - b)
+        elected = torch.sign(wf * tf + ws * ts)
+        agree_f = (torch.sign(tf) == elected) & (tf != 0.0)
+        agree_s = (torch.sign(ts) == elected) & (ts != 0.0)
+        num = torch.where(agree_f, wf * tf, torch.zeros_like(tf)) + torch.where(agree_s, ws * ts, torch.zeros_like(ts))
+        den = torch.where(agree_f, wf, 0.0) + torch.where(agree_s, ws, 0.0)
+        return b + torch.where(den > 0.0, num / torch.clamp(den, min=1e-12), torch.zeros_like(num))
+    if method == "dare":
+        if b_t is None:
+            raise ValueError("base_sd required for DARE merging.")
+        b = b_t.to(device=device, dtype=torch.float32)
+        ws = float(weight_slow)
+        p = float(cfg.dare_drop_rate)
+        scale = 1.0 / (1.0 - p) if p > 0.0 else 1.0
+        gen = torch.Generator(device=device)
+        gen.manual_seed(cfg.seed + (zlib.crc32(name.encode("utf-8")) & 0xFFFF))
+        keep_f = (torch.rand(f.shape, generator=gen, device=device, dtype=torch.float32) >= p).to(torch.float32)
+        keep_s = (torch.rand(s.shape, generator=gen, device=device, dtype=torch.float32) >= p).to(torch.float32)
+        return b + (1.0 - ws) * ((f - b) * keep_f * scale) + ws * ((s - b) * keep_s * scale)
+    raise ValueError(f"Unknown merge method: {method!r}")
+
+
 def _apply_merged_state_to_model(
     model: Any,
     fast_sd: dict[str, Any],
@@ -61,44 +158,28 @@ def _apply_merged_state_to_model(
     genome: np.ndarray | None = None,
     weight_slow: float = 0.5,
 ) -> None:
-    """Copy merged weights directly into live GPU model parameters (zero disk writes)."""
+    """Copy merged weights directly into live GPU model parameters (zero disk writes, low RAM)."""
     import torch
 
     with torch.no_grad():
         for name, param in model.named_parameters():
             if name not in fast_sd or name not in slow_sd:
                 continue
-            f_arr = fast_sd[name].detach().float().cpu().numpy()
-            s_arr = slow_sd[name].detach().float().cpu().numpy()
-
-            if method == "fast":
-                merged = f_arr
-            elif method == "slow":
-                merged = s_arr
-            elif method == "linear":
-                merged = linear_merge_array(f_arr, s_arr, weight_slow)
-            elif method == "slerp":
-                merged = slerp_merge_array(f_arr, s_arr, weight_slow)
-            elif method == "ties":
-                if base_sd is None or name not in base_sd:
-                    raise ValueError("base_sd required for TIES merging.")
-                b_arr = base_sd[name].detach().float().cpu().numpy()
-                merged = ties_merge_array(b_arr, f_arr, s_arr, weight_slow=weight_slow, density=cfg.ties_density)
-            elif method == "dare":
-                if base_sd is None or name not in base_sd:
-                    raise ValueError("base_sd required for DARE merging.")
-                b_arr = base_sd[name].detach().float().cpu().numpy()
-                merged = dare_merge_array(b_arr, f_arr, s_arr, weight_slow=weight_slow, drop_rate=cfg.dare_drop_rate, seed=cfg.seed + (hash(name) & 0xFFFF))
-            elif method == "evo_l2s":
-                assert genome is not None
-                merged = apply_genome_layer_weights(
-                    name, f_arr, s_arr, genome, num_layers=cfg.num_layers, num_blocks=cfg.num_layer_blocks, mode="slerp"
-                )
-            else:
-                raise ValueError(f"Unknown merge method: {method!r}")
-
-            param.copy_(torch.from_numpy(merged).to(device=param.device, dtype=param.dtype))
-        if hasattr(model, "tie_weights"):
+            b_t = base_sd.get(name) if base_sd is not None else None
+            merged = _merge_tensor_torch(
+                name,
+                fast_sd[name],
+                slow_sd[name],
+                b_t,
+                method=method,
+                cfg=cfg,
+                genome=genome,
+                weight_slow=weight_slow,
+                device=param.device,
+            )
+            param.copy_(merged.to(device=param.device, dtype=param.dtype))
+            del merged
+        if hasattr(model, "tie_weights") and getattr(getattr(model, "config", None), "tie_word_embeddings", False):
             model.tie_weights()
 
 
@@ -113,6 +194,7 @@ def _evaluate_prompts(
     batch_size: int,
     temperature: float,
     device: Any,
+    add_special_tokens: bool = True,
 ) -> tuple[float, float, list[int]]:
     import torch
 
@@ -133,13 +215,24 @@ def _evaluate_prompts(
     if do_sample:
         gen_kw["temperature"] = temperature
         gen_kw["top_p"] = 0.95
+    else:
+        # Clear sampling flags inherited from R1-Distill generation_config.json
+        gen_kw["temperature"] = None
+        gen_kw["top_p"] = None
 
     model.eval()
     with torch.no_grad():
         for start in range(0, len(prompts), batch_size):
             batch_p = prompts[start : start + batch_size]
             batch_g = golds[start : start + batch_size]
-            enc = tokenizer(batch_p, return_tensors="pt", padding=True, truncation=True, max_length=768).to(device)
+            enc = tokenizer(
+                batch_p,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=768,
+                add_special_tokens=add_special_tokens,
+            ).to(device)
             p_len = enc["input_ids"].shape[1]
             outs = model.generate(**enc, **gen_kw)
             for row, gold in zip(outs, batch_g):
@@ -174,10 +267,10 @@ def _score_calibration_entropies(
     with torch.no_grad():
         for p in prompts:
             enc = tokenizer(p, return_tensors="pt", truncation=True, max_length=768).to(device)
-            logits = model(**enc).logits[0, -1].float()
+            logits = model(**enc, use_cache=False).logits[0, -1].float()
             log_probs = torch.log_softmax(logits, dim=-1)
             probs = log_probs.exp()
-            ent = float(-(probs * log_probs).sum().item())
+            ent = float(-torch.nan_to_num(probs * log_probs, nan=0.0).sum().item())
             entropies.append(ent)
     return entropies
 
@@ -216,25 +309,55 @@ def run_evo_merge_experiment(cfg: EvoMergeConfig) -> dict[str, Any]:
     test_prompts_unified = [format_unified_math_prompt(q) for q in test_q]
     test_golds = [extract_gsm8k_gold(test_ds[i]["answer"]) for i in test_idx]
 
-    print("[init] Loading fast, slow, and base state dicts into CPU RAM...", flush=True)
+    print("[init] Evaluating native fast_model ceiling with its own RoPE/config, then offloading...", flush=True)
     tok_slow = AutoTokenizer.from_pretrained(cfg.slow_model_name)
     tok_fast = AutoTokenizer.from_pretrained(cfg.fast_model_name)
-    eos_set = {R1_EOS_ID, QWEN_IM_END_ID}
+    merged_eos_set = {R1_EOS_ID, QWEN_IM_END_ID}
     for tok in (tok_slow, tok_fast):
         if tok.eos_token_id is not None:
-            eos_set.add(int(tok.eos_token_id))
-    eos_ids = sorted(eos_set)
+            merged_eos_set.add(int(tok.eos_token_id))
+    eos_ids = sorted(merged_eos_set)
 
-    fast_model_cpu = _load_causal_lm(AutoModelForCausalLM, cfg.fast_model_name, model_dtype)
-    fast_sd = {k: v.clone() for k, v in fast_model_cpu.state_dict().items()}
-    del fast_model_cpu
+    def _native_prompts(tok: Any, qs: list[str]) -> list[str]:
+        out = []
+        for q in qs:
+            txt = tok.apply_chat_template(
+                [{"role": "user", "content": f"{q.strip()}\nPlease reason step by step, and put your final numerical answer within \\boxed{{}}."}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            out.append(txt if isinstance(txt, str) else str(txt))
+        return out
+
+    baseline_test: list[dict[str, Any]] = []
+
+    # Evaluate fast_native on its OWN model instance (preserves rope_theta=1e6 & tie_word_embeddings=True!)
+    fast_model = _load_causal_lm(AutoModelForCausalLM, cfg.fast_model_name, model_dtype).to(device).eval()
+    fast_eos = [int(tok_fast.eos_token_id)] if tok_fast.eos_token_id is not None else [QWEN_IM_END_ID]
+    f_prompts = _native_prompts(tok_fast, test_q)
+    f_acc, f_tok, f_lens = _evaluate_prompts(
+        fast_model, tok_fast, f_prompts, test_golds,
+        eos_ids=fast_eos, max_new_tokens=cfg.max_new_tokens, batch_size=cfg.eval_batch_size,
+        temperature=cfg.temperature, device=device, add_special_tokens=False,
+    )
+    baseline_test.append({"name": "fast_native", "kind": "endpoint", "accuracy": round(f_acc, 5), "mean_tokens": round(f_tok, 2), "lengths": f_lens})
+    print(f"[test] fast_native    acc={f_acc*100:5.1f}%  tokens={f_tok:6.1f}", flush=True)
+    # Move off GPU without extra .clone() duplication; preserve shared tied storage if present
+    fast_sd = {k: v.detach().cpu() for k, v in fast_model.cpu().state_dict().items()}
+    del fast_model
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     base_model_cpu = _load_causal_lm(AutoModelForCausalLM, cfg.base_model_name, model_dtype)
-    base_sd = {k: v.clone() for k, v in base_model_cpu.state_dict().items()}
+    base_sd = {k: v.detach().cpu() for k, v in base_model_cpu.state_dict().items()}
     del base_model_cpu
 
-    # Keep slow model live on GPU; snapshot its weights to CPU too!
+    # Keep slow model live on GPU (untied R1-Distill ensures lm_head.weight is yielded by named_parameters!)
     gpu_model = _load_causal_lm(AutoModelForCausalLM, cfg.slow_model_name, model_dtype).to(device).eval()
+    if getattr(getattr(gpu_model, "config", None), "tie_word_embeddings", False) and (
+        "lm_head.weight" in fast_sd or "lm_head.weight" in base_sd
+    ):
+        print("[warn] Live gpu_model ties lm_head; untied source lm_head weights will share embed_tokens.", flush=True)
     slow_sd = {k: v.detach().cpu().clone() for k, v in gpu_model.state_dict().items()}
 
     # 1. Entropy-guided fitness subset selection (using slow model)
@@ -248,38 +371,18 @@ def run_evo_merge_experiment(cfg: EvoMergeConfig) -> dict[str, Any]:
         encoding="utf-8",
     )
 
-    # 2. Native endpoint ceilings (transparency check!)
-    def _native_prompts(tok: Any, qs: list[str]) -> list[str]:
-        out = []
-        for q in qs:
-            txt = tok.apply_chat_template(
-                [{"role": "user", "content": f"{q.strip()}\nPut your final numerical answer inside \\boxed{{}}."}],
-                tokenize=False,
-                add_generation_prompt=True,
-            )
-            out.append(txt if isinstance(txt, str) else str(txt))
-        return out
-
-    baseline_test: list[dict[str, Any]] = []
-    # Slow native
+    # 2. Slow native ceiling with its own template + EOS (add_special_tokens=False prevents double BOS)
+    slow_eos = [int(tok_slow.eos_token_id)] if tok_slow.eos_token_id is not None else [R1_EOS_ID]
+    s_prompts = _native_prompts(tok_slow, test_q)
     s_acc, s_tok, s_lens = _evaluate_prompts(
-        gpu_model, tok_slow, test_prompts_unified, test_golds,
-        eos_ids=eos_ids, max_new_tokens=cfg.max_new_tokens, batch_size=cfg.eval_batch_size, temperature=cfg.temperature, device=device,
+        gpu_model, tok_slow, s_prompts, test_golds,
+        eos_ids=slow_eos, max_new_tokens=cfg.max_new_tokens, batch_size=cfg.eval_batch_size,
+        temperature=cfg.temperature, device=device, add_special_tokens=False,
     )
-    baseline_test.append({"name": "slow_native", "kind": "endpoint", "accuracy": round(s_acc, 5), "mean_tokens": round(s_tok, 2), "lengths": s_lens})
+    baseline_test.insert(0, {"name": "slow_native", "kind": "endpoint", "accuracy": round(s_acc, 5), "mean_tokens": round(s_tok, 2), "lengths": s_lens})
     print(f"[test] slow_native    acc={s_acc*100:5.1f}%  tokens={s_tok:6.1f}", flush=True)
 
-    # Fast native
-    _apply_merged_state_to_model(gpu_model, fast_sd, slow_sd, base_sd, method="fast", cfg=cfg)
-    f_prompts = _native_prompts(tok_fast, test_q)
-    f_acc, f_tok, f_lens = _evaluate_prompts(
-        gpu_model, tok_fast, f_prompts, test_golds,
-        eos_ids=eos_ids, max_new_tokens=cfg.max_new_tokens, batch_size=cfg.eval_batch_size, temperature=cfg.temperature, device=device,
-    )
-    baseline_test.append({"name": "fast_native", "kind": "endpoint", "accuracy": round(f_acc, 5), "mean_tokens": round(f_tok, 2), "lengths": f_lens})
-    print(f"[test] fast_native    acc={f_acc*100:5.1f}%  tokens={f_tok:6.1f}", flush=True)
-
-    # Static merge baselines under identical unified prompt
+    # Static merge baselines under identical unified prompt + multi-EOS loop guard
     static_specs = [
         ("linear_0.5", "linear", 0.5),
         ("slerp_0.5", "slerp", 0.5),
@@ -289,7 +392,7 @@ def run_evo_merge_experiment(cfg: EvoMergeConfig) -> dict[str, Any]:
     ]
     for label, method, w_slow in static_specs:
         _apply_merged_state_to_model(gpu_model, fast_sd, slow_sd, base_sd, method=method, cfg=cfg, weight_slow=w_slow)
-        acc, tok, lens = _evaluate_prompts(
+        acc, tok, _lens = _evaluate_prompts(
             gpu_model, tok_slow, test_prompts_unified, test_golds,
             eos_ids=eos_ids, max_new_tokens=cfg.max_new_tokens, batch_size=cfg.eval_batch_size, temperature=cfg.temperature, device=device,
         )
@@ -344,15 +447,21 @@ def run_evo_merge_experiment(cfg: EvoMergeConfig) -> dict[str, Any]:
         offspring = [_eval_genome(g, gen + 1) for g in offspring_genomes]
         pop = select_next_generation(pop + offspring, cfg.pop_size)
 
-    # 4. Held-out test evaluation of Pareto representatives
+    # 4. Held-out test evaluation of Pareto representatives (deduplicated if front_0 < 3)
     reps = pick_pareto_representatives(all_evaluated, max_tokens_scale=float(cfg.max_new_tokens))
+    eval_cache: dict[tuple[float, ...], tuple[float, float, list[int]]] = {}
     evo_test: list[dict[str, Any]] = []
     for rep_name, ind in reps.items():
-        _apply_merged_state_to_model(gpu_model, fast_sd, slow_sd, base_sd, method="evo_l2s", cfg=cfg, genome=ind.genome)
-        acc, tok, lens = _evaluate_prompts(
-            gpu_model, tok_slow, test_prompts_unified, test_golds,
-            eos_ids=eos_ids, max_new_tokens=cfg.max_new_tokens, batch_size=cfg.eval_batch_size, temperature=cfg.temperature, device=device,
-        )
+        g_key = tuple(round(float(x), 6) for x in ind.genome.tolist())
+        if g_key in eval_cache:
+            acc, tok, lens = eval_cache[g_key]
+        else:
+            _apply_merged_state_to_model(gpu_model, fast_sd, slow_sd, base_sd, method="evo_l2s", cfg=cfg, genome=ind.genome)
+            acc, tok, lens = _evaluate_prompts(
+                gpu_model, tok_slow, test_prompts_unified, test_golds,
+                eos_ids=eos_ids, max_new_tokens=cfg.max_new_tokens, batch_size=cfg.eval_batch_size, temperature=cfg.temperature, device=device,
+            )
+            eval_cache[g_key] = (acc, tok, lens)
         tok_savings = round((1.0 - tok / max(s_tok, 1e-6)) * 100.0, 2)
         rec = {
             "name": rep_name,

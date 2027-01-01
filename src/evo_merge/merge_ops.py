@@ -127,14 +127,16 @@ def dare_merge_array(
     seed: int = 42,
 ) -> np.ndarray:
     """DARE-Linear merging: randomly drops task-vector entries and rescales by ``1 / (1 - drop_rate)``."""
+    if not (0.0 <= float(drop_rate) < 1.0):
+        raise ValueError(f"drop_rate must be in [0, 1), got {drop_rate!r}")
     b = base.astype(np.float32)
     tau_f = fast.astype(np.float32) - b
     tau_s = slow.astype(np.float32) - b
     rng = np.random.default_rng(seed)
     scale = 1.0 / (1.0 - float(drop_rate)) if drop_rate > 0.0 else 1.0
 
-    keep_f = (rng.random(tau_f.shape) >= drop_rate).astype(np.float32)
-    keep_s = (rng.random(tau_s.shape) >= drop_rate).astype(np.float32)
+    keep_f = (rng.random(tau_f.shape, dtype=np.float32) >= drop_rate).astype(np.float32)
+    keep_s = (rng.random(tau_s.shape, dtype=np.float32) >= drop_rate).astype(np.float32)
     ws = float(weight_slow)
     merged_tau = (1.0 - ws) * (tau_f * keep_f * scale) + ws * (tau_s * keep_s * scale)
     return (b + merged_tau).astype(np.float32)

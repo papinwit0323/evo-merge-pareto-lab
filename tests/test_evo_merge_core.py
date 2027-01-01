@@ -50,6 +50,10 @@ def test_configs_and_lazy_imports():
 
 def test_math_eval_exact_extraction():
     assert extract_gsm8k_gold("Step 1\n#### $1,250.5") == 1250.5
+    assert extract_gsm8k_gold("Step 1\n#### 1234") == 1234.0
+    assert extract_predicted_number(r"\boxed{1000}") == 1000.0
+    assert extract_predicted_number(r"\boxed{2500.5}") == 2500.5
+    assert extract_predicted_number(r"\boxed{-\frac{3}{2}}") == -1.5
     assert extract_predicted_number("<think>999 wrong draft</think>\nFinal answer is \\boxed{42}.") == 42.0
     assert extract_predicted_number("Result: \\boxed{\\frac{3}{2}}") == 1.5
     assert is_math_correct("<think>guess 100</think>\\boxed{18}", 18.0) is True

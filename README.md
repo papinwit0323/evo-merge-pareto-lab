@@ -12,7 +12,7 @@ A **gradient-free weight-space optimization lab** adapting **[Evo-L2S (arXiv:260
 
 ```mermaid
 flowchart LR
-    A["Fast (Qwen2.5-1.5B-Instruct)\nSlow (R1-Distill-Qwen-1.5B)\nBase (Qwen2.5-1.5B)"] --> B["In-Memory Weight Swap\n(<0.4s/merge on 1 GPU)"]
+    A["Fast (Qwen2.5-1.5B-Instruct)\nSlow (R1-Distill-Qwen-1.5B)\nBase (Qwen2.5-1.5B)"] --> B["In-Memory GPU Weight Merge\n(tensor-by-tensor, zero disk writes)"]
     C["GSM8K Train (120)\nEntropy-Guided Subset (40)"] --> D["NSGA-II Optimizer\n8-Gene Layer-Wise Genome"]
     B --> D
     D --> E["Pareto Front\n(Accuracy vs Output Tokens)"]
